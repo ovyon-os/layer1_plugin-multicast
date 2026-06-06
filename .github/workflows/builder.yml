@@ -1,0 +1,126 @@
+name: Build plugin
+
+on:
+  pull_request:
+    branches: ["master"]
+  release:
+    types: ["published"]
+  push:
+    branches: ["master"]
+    paths:
+    - Dockerfile
+    - 'rootfs/**'
+
+env:
+  ARCHITECTURES: '["amd64", "aarch64"]'
+  BUILD_NAME: multicast
+  BUILD_TYPE: plugin
+  IMAGE_NAME: hassio-multicast
+
+permissions:
+  contents: read
+
+jobs:
+  init:
+    name: Initialize build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      publish: ${{ steps.version.outputs.publish }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+    - name: Checkout the repository
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      with:
+        fetch-depth: 0
+
+    - name: Get version
+      id: version
+      uses: ovyon/actions/helpers/version@master
+      with:
+        type: ${{ env.BUILD_TYPE }}
+
+    - name: Get build matrix
+      id: matrix
+      uses: ovyon/builder/actions/prepare-multi-arch-matrix@62a1597b84b3461abad9816d9cd92862a2b542c3 # 2026.03.2
+      with:
+        architectures: ${{ env.ARCHITECTURES }}
+        image-name: ${{ env.IMAGE_NAME }}
+
+  build:
+    name: Build ${{ matrix.arch }} image
+    needs: init
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        id: build
+        uses: ovyon/builder/actions/build-image@62a1597b84b3461abad9816d9cd92862a2b542c3 # 2026.03.2
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          cosign-base-identity: 'https://github.com/ovyon/docker-base/.*'
+          cosign-base-verify: ghcr.io/ovyon/base:3.23
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.init.outputs.version }}
+            latest
+          push: ${{ needs.init.outputs.publish == 'true' }}
+          version: ${{ needs.init.outputs.version }}
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: [init, build]
+    if: needs.init.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      packages: write
+    steps:
+      - name: Publish multi-arch manifest
+        uses: ovyon/builder/actions/publish-multi-arch-manifest@62a1597b84b3461abad9816d9cd92862a2b542c3 # 2026.03.2
+        with:
+          architectures: ${{ env.ARCHITECTURES }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          image-name: ${{ env.IMAGE_NAME }}
+          image-tags: |
+            ${{ needs.init.outputs.version }}
+            latest
+
+  version:
+    name: Update version
+    if: github.repository_owner == 'ovyon'
+    needs: [init, build, manifest]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout the repository
+      if: needs.init.outputs.publish == 'true'
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+    - name: Initialize git
+      if: needs.init.outputs.publish == 'true'
+      uses: ovyon/actions/helpers/git-init@master
+      with:
+        name: ${{ secrets.GIT_NAME }}
+        email: ${{ secrets.GIT_EMAIL }}
+        token: ${{ secrets.GIT_TOKEN }}
+
+    - name: Update version file
+      if: needs.init.outputs.publish == 'true'
+      uses: ovyon/actions/helpers/version-push@master
+      with:
+        key: ${{ env.BUILD_NAME }}
+        version: ${{ needs.init.outputs.version }}
+        channel: ${{ needs.init.outputs.channel }}
